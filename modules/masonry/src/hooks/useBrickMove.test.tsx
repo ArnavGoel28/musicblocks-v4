@@ -3,19 +3,29 @@
 // The file is .tsx so it runs in the dom project — importing the hook pulls in
 // interact.js, which expects a window at module scope.
 
-import { act, cleanup, render, renderHook } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRef } from 'react';
 
 import { makeEmptyStatement } from '@/mocks/tower';
 import { useBrickLayoutStore } from '@/stores/brick';
 import { useConnectionPreviewStore } from '@/stores/connection-preview';
+import { useWorkspaceScaleStore } from '@/stores/scale';
 import { useTrashStore } from '@/stores/trash';
 import { useWorkspaceViewportStore } from '@/stores/viewport';
 import { useWorkspaceStore } from '@/stores/workspace';
-import { AUTO_PAN_MAX_STEP, DRAG_CLICK_SUPPRESSION_MS } from '@/utils/constants';
+import {
+  AUTO_PAN_MAX_STEP,
+  DEFAULT_SCALE_LEVEL,
+  DRAG_CLICK_SUPPRESSION_MS,
+  PAGE_PAN_STEP,
+  PAN_STEP,
+  SCALE_LEVEL_CONFIG,
+  type ScaleLevel,
+} from '@/utils/constants';
 
 import { useBrickMove } from './useBrickMove';
+import { useCanvasKeyboardNav } from './useCanvasKeyboardNav';
 
 const { interactableMock, interactMock } = vi.hoisted(() => {
   const interactableMock = {
@@ -369,6 +379,124 @@ describe('useBrickMove drag', () => {
       listeners().move(pointerAt(RIGHT_EDGE - 30));
 
       expect(frames.size).toBe(0);
+    });
+  });
+
+  describe('keyboard pan during a drag', () => {
+    /** Grip from the issue: 18px inside the brick's left edge, at zoom level 3 (1.25x). */
+    const GRIP_INSET = 18;
+
+    /** Mounts keyboard navigation beside the drag, the way the workspace canvas does. */
+    function mountKeyboardNav() {
+      renderHook(() => useCanvasKeyboardNav());
+    }
+
+    /**
+     * Screen-space offset from the pointer to the brick's left edge. The brick is drawn at
+     * `offset + tower position`, so a pan that is not compensated shows up here.
+     */
+    function gripFromLeft(pointerX: number) {
+      return pointerX - (CANVAS_RECT.left + offset().x + towerPosition().x);
+    }
+
+    beforeEach(() => {
+      useWorkspaceScaleStore.getState().setLevel(DEFAULT_SCALE_LEVEL);
+    });
+
+    afterEach(() => {
+      useWorkspaceScaleStore.getState().reset();
+    });
+
+    it.each([
+      [2, SCALE_LEVEL_CONFIG[2].brickScale],
+      [3, SCALE_LEVEL_CONFIG[3].brickScale],
+    ] as [ScaleLevel, number][])(
+      'keeps the pointer-to-brick grip after ArrowRight at scale level %s (%sx)',
+      (level) => {
+        useWorkspaceScaleStore.getState().setLevel(level);
+        mountKeyboardNav();
+        mountBrickMove();
+
+        // Seat the pointer `GRIP_INSET` inside the brick's left edge, then drag toward the centre.
+        const pointerX = CANVAS_RECT.left + towerPosition().x + GRIP_INSET;
+        listeners().move({
+          dx: 20,
+          dy: 10,
+          clientX: pointerX + 20,
+          clientY: CANVAS_RECT.top + CANVAS_RECT.height / 2,
+        });
+
+        const heldX = pointerX + 20;
+        expect(gripFromLeft(heldX)).toBe(GRIP_INSET);
+
+        fireEvent.keyDown(window, { key: 'ArrowRight' });
+
+        // The issue's numbers: a 50px pan used to leave this grip 32px outside the left edge.
+        expect(offset()).toEqual({ x: PAN_STEP, y: 0 });
+        expect(gripFromLeft(heldX)).toBe(GRIP_INSET);
+
+        listeners().move({
+          dx: 8,
+          dy: 0,
+          clientX: heldX + 8,
+          clientY: CANVAS_RECT.top + CANVAS_RECT.height / 2,
+        });
+
+        expect(gripFromLeft(heldX + 8)).toBe(GRIP_INSET);
+      },
+    );
+
+    it('keeps the grip after PageDown, Home, and End', () => {
+      mountKeyboardNav();
+      mountBrickMove();
+
+      const pointerX = CANVAS_RECT.left + towerPosition().x + GRIP_INSET;
+      listeners().move({
+        dx: 12,
+        dy: 6,
+        clientX: pointerX + 12,
+        clientY: CANVAS_RECT.top + CANVAS_RECT.height / 2,
+      });
+      const heldX = pointerX + 12;
+      const visualY = () => offset().y + towerPosition().y;
+      const seatedY = visualY();
+
+      fireEvent.keyDown(window, { key: 'PageDown' });
+      expect(offset().y).toBe(PAGE_PAN_STEP);
+      expect(visualY()).toBe(seatedY);
+      expect(gripFromLeft(heldX)).toBe(GRIP_INSET);
+
+      fireEvent.keyDown(window, { key: 'Home' });
+      expect(offset()).toEqual({ x: 0, y: 0 });
+      expect(visualY()).toBe(seatedY);
+      expect(gripFromLeft(heldX)).toBe(GRIP_INSET);
+
+      fireEvent.keyDown(window, { key: 'End' });
+      expect(gripFromLeft(heldX)).toBe(GRIP_INSET);
+      expect(visualY()).toBe(seatedY);
+    });
+
+    it('does not move a settled tower when the keyboard pans with no drag active', () => {
+      mountKeyboardNav();
+      const brick = document.createElement('div');
+      renderHook(() => useBrickMove(BRICK_ID, { current: brick }));
+
+      const before = towerPosition();
+      fireEvent.keyDown(window, { key: 'ArrowRight' });
+
+      expect(offset()).toEqual({ x: PAN_STEP, y: 0 });
+      expect(towerPosition()).toEqual(before);
+    });
+
+    it('leaves the tower where it is when a keyboard pan is clamped at the origin', () => {
+      mountKeyboardNav();
+      mountBrickMove();
+
+      const before = towerPosition();
+      fireEvent.keyDown(window, { key: 'ArrowLeft' });
+
+      expect(offset()).toEqual({ x: 0, y: 0 });
+      expect(towerPosition()).toEqual(before);
     });
   });
 });
